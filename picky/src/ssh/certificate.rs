@@ -11,7 +11,7 @@ use crate::ssh::public_key::{SshBasePublicKey, SshPublicKey, SshPublicKeyError};
 
 use byteorder::{BigEndian, WriteBytesExt};
 use rand::RngExt;
-use rsa::RsaPublicKey;
+use rsa::PublicKey as RsaPublicKey;
 use rsa::traits::PublicKeyParts as _;
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -42,7 +42,7 @@ pub enum SshCertificateError {
     #[error("Certificate had invalid public key: {0:?}")]
     InvalidPublicKey(#[from] SshPublicKeyError),
     #[error(transparent)]
-    RsaError(#[from] rsa::errors::Error),
+    RsaError(#[from] rsa::Error),
     #[error(transparent)]
     KeyError(#[from] KeyError),
     #[error(transparent)]

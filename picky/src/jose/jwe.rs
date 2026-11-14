@@ -16,7 +16,7 @@ use base64::{DecodeError, Engine as _};
 use crypto_common::Generate as _;
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
-use rsa::{Oaep, Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+use rsa::{Oaep, Pkcs1v15Encrypt, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -100,8 +100,8 @@ pub enum JweError {
     RandError(#[from] rand::rngs::SysError),
 }
 
-impl From<rsa::errors::Error> for JweError {
-    fn from(e: rsa::errors::Error) -> Self {
+impl From<rsa::Error> for JweError {
+    fn from(e: rsa::Error) -> Self {
         Self::Rsa { context: e.to_string() }
     }
 }

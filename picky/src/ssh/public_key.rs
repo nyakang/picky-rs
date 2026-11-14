@@ -13,7 +13,7 @@ pub enum SshPublicKeyError {
     #[error("invalid UTF-8")]
     InvalidUtf8,
     #[error(transparent)]
-    RsaError(#[from] rsa::errors::Error),
+    RsaError(#[from] rsa::Error),
     #[error(transparent)]
     Base64DecodeError(#[from] base64::DecodeError),
     #[error("Unknown key type. We only support RSA")]

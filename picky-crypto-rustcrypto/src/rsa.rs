@@ -4,7 +4,7 @@ use picky_crypto::{
     SignatureAlgorithm, SignatureVerifier, Zeroizing,
 };
 use rsa::{
-    BoxedUint, RsaPrivateKey, RsaPublicKey,
+    BoxedUint, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey,
     pkcs1::EncodeRsaPublicKey,
     pkcs8::{EncodePrivateKey, PrivateKeyInfoRef, Version, der::Decode},
     signature::Verifier,
@@ -50,8 +50,8 @@ const fn der_integer_len(bits: usize) -> usize {
 const MODULUS_LEN: usize = der_integer_len(RsaPublicKey::MAX_SIZE);
 const EXPONENT_LEN: usize = der_integer_len((u64::BITS - RsaPublicKey::MAX_PUB_EXPONENT.leading_zeros()) as usize);
 
-/// INVARIANT: the encoded length of the longest PKCS#1 `RSAPublicKey` within the library's limits (rsa 0.10.0-rc.18,
-/// src/key.rs:216–222).
+/// INVARIANT: the encoded length of the longest PKCS#1 `RSAPublicKey` within the library's limits
+/// (rsa 0.10.0, src/public_key.rs, `PublicKey::MAX_SIZE` and `MAX_PUB_EXPONENT`).
 const PUBLIC_KEY_MAX_LEN: usize = der_len(MODULUS_LEN + EXPONENT_LEN);
 
 fn load_public_key(der: &[u8], algorithm: Algorithm) -> Result<RsaPublicKey, Error> {
@@ -59,14 +59,14 @@ fn load_public_key(der: &[u8], algorithm: Algorithm) -> Result<RsaPublicKey, Err
     if der.len() > PUBLIC_KEY_MAX_LEN {
         return Err(Error::Unsupported(algorithm));
     }
-    let parsed = rsa::pkcs1::RsaPublicKey::from_der(der).map_err(|_| Error::InvalidKey)?;
+    let parsed = rsa::pkcs1::RsaPublicKeyRef::from_der(der).map_err(|_| Error::InvalidKey)?;
     let n = uint(parsed.modulus.as_bytes(), precision(parsed.modulus.as_bytes())?)?;
     let e = uint(
         parsed.public_exponent.as_bytes(),
         precision(parsed.public_exponent.as_bytes())?,
     )?;
-    // Classification follows the library's check order: modulus size, structure, then exponent bounds (rsa
-    // 0.10.0-rc.18, src/key.rs:228–234,714–745).
+    // Capacity errors stay distinct from malformed keys (rsa 0.10.0, src/public_key.rs,
+    // `PublicKey::new_with_size_limits`).
     RsaPublicKey::new(n, e).map_err(|error| match error {
         rsa::Error::ModulusTooLarge | rsa::Error::PublicExponentTooLarge => Error::Unsupported(algorithm),
         _ => Error::InvalidKey,
@@ -114,17 +114,9 @@ impl SignatureVerifier for Verify {
     }
 }
 
-fn encryption_supported(algorithm: AsymmetricEncryptionAlgorithm) -> bool {
-    matches!(
-        algorithm,
-        AsymmetricEncryptionAlgorithm::RsaPkcs1v15
-            | AsymmetricEncryptionAlgorithm::RsaOaepSha1
-            | AsymmetricEncryptionAlgorithm::RsaOaepSha256
-    )
-}
 fn error(error: rsa::Error) -> Error {
-    // Decryption re-encrypts its result and reports a mismatch as Internal, mapped to InvalidKey (rsa 0.10.0-rc.18,
-    // src/algorithms/rsa.rs:156–172; src/pkcs1v15.rs:180; src/oaep.rs:279).
+    // OAEP checks the private operation before unpadding (rsa 0.10.0, src/oaep.rs).
+    // Internal key failures remain InvalidKey rather than padding failures.
     match error {
         rsa::Error::Rng => Error::ProviderFailure,
         rsa::Error::MessageTooLong => Error::InvalidInput,
@@ -133,7 +125,7 @@ fn error(error: rsa::Error) -> Error {
     }
 }
 fn encrypt<P: PaddingScheme>(key: &RsaPublicKey, plaintext: &[u8], padding: P) -> Result<OutputBytes, Error> {
-    // Native ciphertext output is modulus-sized (rsa 0.10.0-rc.18, src/pkcs1v15.rs:159; src/oaep.rs:218).
+    // Native ciphertext output is modulus-sized (rsa 0.10.0, src/pkcs1v15.rs and src/oaep.rs).
     padding
         .encrypt(&mut getrandom::SysRng, key, plaintext)
         .map(|output| OutputBytes::new(Zeroizing::new(output)))
@@ -177,12 +169,12 @@ impl PrivateKeyLoader for Loader {
         if info.algorithm.parameters_any().map_err(|_| Error::InvalidKey)? != rsa::pkcs8::der::asn1::Null.into() {
             return Err(Error::InvalidKey);
         }
-        let parsed = rsa::pkcs1::RsaPrivateKey::from_der(info.private_key.as_bytes()).map_err(|_| Error::InvalidKey)?;
+        let parsed =
+            rsa::pkcs1::RsaPrivateKeyRef::from_der(info.private_key.as_bytes()).map_err(|_| Error::InvalidKey)?;
         // The library's public-key limits apply after parsing and before key construction.
-        // The library loads private keys of any modulus size (rsa 0.10.0-rc.18, src/key.rs:706–710) and reports an
-        // oversized exponent only as a malformed key (src/encoding.rs:66; src/key.rs:723–729).
-        // Key construction converts d, p and q at the modulus precision, and its stack use grows with the modulus
-        // (src/encoding.rs:41–66).
+        // Private-key decoding maps constructor errors to malformed keys (rsa 0.10.0, src/encoding.rs).
+        // Check capacity first so an oversized modulus or exponent is reported as Unsupported.
+        // The decoder converts d, p and q at modulus precision, so bound them before construction.
         // DER parsing does not grow with the input, so no length cap precedes it; PKCS#8 attributes, which the decoder
         // skips (pkcs8 0.11.0, src/private_key_info.rs:223–224), would make a whole-document cap refuse valid keys.
         // `as_bytes` strips the sign octet, so 8192 bits is 1024 bytes (der 0.8.2,
@@ -193,7 +185,22 @@ impl PrivateKeyLoader for Loader {
         {
             return Err(Error::Unsupported(Algorithm::PrivateKeyLoading(KeyType::Rsa)));
         }
-        let key = RsaPrivateKey::try_from(info).map_err(|_| Error::InvalidKey)?;
+        if parsed.version() != rsa::pkcs1::Version::TwoPrime {
+            return Err(Error::InvalidKey);
+        }
+        // Always use modulus-width factors to preserve legacy unbalanced imports.
+        // This policy is public and never selected based on secret factor widths.
+        let bits = precision(parsed.modulus.as_bytes())?;
+        let key = RsaPrivateKey::from_components_with_wide_primes(
+            uint(parsed.modulus.as_bytes(), bits)?,
+            uint(exponent, precision(exponent)?)?,
+            uint(parsed.private_exponent.as_bytes(), bits)?,
+            vec![
+                uint(parsed.prime1.as_bytes(), bits)?,
+                uint(parsed.prime2.as_bytes(), bits)?,
+            ],
+        )
+        .map_err(|_| Error::InvalidKey)?;
         Ok(Box::new(Key(key)))
     }
 }
@@ -231,7 +238,7 @@ fn generate_pkcs8(bits: usize) -> Result<OutputBytes, Error> {
     crate::util::output(document.as_bytes())
 }
 fn signing_error(error: rsa::Error, algorithm: SignatureAlgorithm) -> Error {
-    // An undersized modulus is MessageTooLong (rsa 0.10.0-rc.18, src/algorithms/pkcs1v15.rs:120–125).
+    // An undersized signing modulus is MessageTooLong (rsa 0.10.0, src/algorithms/pkcs1v15.rs).
     // Signing checks its result like decryption and reports a mismatch as Internal, mapped to InvalidKey
     // (src/algorithms/rsa.rs:156–172; src/pkcs1v15.rs:209).
     match error {
@@ -247,8 +254,8 @@ fn sign<D: sha2::Digest + rsa::pkcs8::AssociatedOid>(
     algorithm: SignatureAlgorithm,
 ) -> Result<OutputBytes, Error> {
     let digest = Zeroizing::new(D::digest(message));
-    // The scheme blinds with a fallible generator, unlike `sign_with_rng`, and pads to size(), not whole limbs (rsa
-    // 0.10.0-rc.18, src/key.rs:662; src/traits/padding.rs:35–40; src/pkcs1v15.rs:200–209).
+    // Pass a fallible generator and retain modulus-width output (rsa 0.10.0,
+    // src/traits/padding.rs and src/pkcs1v15.rs, `Pkcs1v15Sign::sign`).
     // UNTESTED: the private-key operation is blinded with the operating-system generator.
     // Blinding counters timing attacks on the private key, and signatures are the same either way.
     // When changing the call, keep passing a generator.
@@ -257,21 +264,12 @@ fn sign<D: sha2::Digest + rsa::pkcs8::AssociatedOid>(
         .map(|signature| OutputBytes::new(Zeroizing::new(signature)))
         .map_err(|error| signing_error(error, algorithm))
 }
-fn decrypt<P: PaddingScheme>(key: &RsaPrivateKey, ciphertext: &[u8], padding: P) -> Result<OutputBytes, Error> {
-    // UNTESTED: the private-key operation is blinded with the operating-system generator.
-    // Blinding counters timing attacks on the private key, and plaintexts are the same either way.
-    // When changing the call, keep passing a generator.
-    padding
-        .decrypt(Some(&mut getrandom::SysRng), key, ciphertext)
-        .map(|output| OutputBytes::new(Zeroizing::new(output)))
-        .map_err(error)
-}
 impl PrivateKey for Key {
     fn key_type(&self) -> KeyType {
         KeyType::Rsa
     }
     fn key_size_bits(&self) -> usize {
-        self.0.n().bits_vartime() as usize
+        self.0.n().bit_width_vartime() as usize
     }
     fn fips(&self) -> bool {
         false
@@ -289,7 +287,7 @@ impl PrivateKey for Key {
                     | SignatureAlgorithm::RsaPkcs1v15Sha3_384
                     | SignatureAlgorithm::RsaPkcs1v15Sha3_512
             ),
-            KeyOperation::Decrypt(algorithm) => encryption_supported(algorithm),
+            KeyOperation::Decrypt(_) => false,
             KeyOperation::PublicKey => true,
             _ => false,
         }
@@ -297,21 +295,11 @@ impl PrivateKey for Key {
     fn sign(&self, algorithm: SignatureAlgorithm, message: &[u8]) -> Result<OutputBytes, Error> {
         with_digest!(algorithm, sign, &self.0, message, algorithm)
     }
-    fn decrypt(&self, algorithm: AsymmetricEncryptionAlgorithm, ciphertext: &[u8]) -> Result<OutputBytes, Error> {
-        if !encryption_supported(algorithm) {
-            return Err(Error::Unsupported(Algorithm::AsymmetricEncryption(algorithm)));
-        }
-        if ciphertext.len() != self.0.size() {
-            return Err(Error::InvalidInput);
-        }
-        match algorithm {
-            AsymmetricEncryptionAlgorithm::RsaPkcs1v15 => decrypt(&self.0, ciphertext, rsa::Pkcs1v15Encrypt),
-            AsymmetricEncryptionAlgorithm::RsaOaepSha1 => decrypt(&self.0, ciphertext, rsa::Oaep::<sha1::Sha1>::new()),
-            AsymmetricEncryptionAlgorithm::RsaOaepSha256 => {
-                decrypt(&self.0, ciphertext, rsa::Oaep::<sha2::Sha256>::new())
-            }
-            _ => Err(Error::Unsupported(Algorithm::AsymmetricEncryption(algorithm))),
-        }
+    fn decrypt(&self, algorithm: AsymmetricEncryptionAlgorithm, _: &[u8]) -> Result<OutputBytes, Error> {
+        // RSA 0.10 follows draft-irtf-cfrg-rsa-guidance-10 for PKCS#1 v1.5
+        // implicit rejection and OAEP's first octet. Those semantics cannot
+        // satisfy this provider's strict RFC 8017 error contract.
+        Err(Error::Unsupported(Algorithm::AsymmetricEncryption(algorithm)))
     }
     fn public_key(&self) -> Result<OutputBytes, Error> {
         let public = self.0.as_public_key().to_pkcs1_der().map_err(|_| Error::InvalidKey)?;
@@ -375,7 +363,7 @@ mod tests {
             (&modulus[..256], &too_large_exponent[..], true),
             (&even_modulus[..], &[1, 0, 1][..], false),
         ] {
-            let der = rsa::pkcs1::RsaPublicKey {
+            let der = rsa::pkcs1::RsaPublicKeyRef {
                 modulus: UintRef::new(n).unwrap(),
                 public_exponent: UintRef::new(e).unwrap(),
             }
@@ -407,7 +395,7 @@ mod tests {
             (1025, Error::Unsupported(Algorithm::PrivateKeyLoading(KeyType::Rsa))),
             (1024, Error::InvalidKey),
         ] {
-            let pkcs1 = rsa::pkcs1::RsaPrivateKey {
+            let pkcs1 = rsa::pkcs1::RsaPrivateKeyRef {
                 modulus: UintRef::new(&modulus[..len]).unwrap(),
                 public_exponent: one,
                 private_exponent: one,
@@ -433,7 +421,7 @@ mod tests {
         let n = UintRef::new(&[0xff; RsaPublicKey::MAX_SIZE / 8]).unwrap();
         let exponent = RsaPublicKey::MAX_PUB_EXPONENT.to_be_bytes();
         let e = UintRef::new(&exponent).unwrap();
-        let public = rsa::pkcs1::RsaPublicKey {
+        let public = rsa::pkcs1::RsaPublicKeyRef {
             modulus: n,
             public_exponent: e,
         };
@@ -469,6 +457,25 @@ mod tests {
     }
 
     // Conformance generates RSA keys only in extended runs, so this keeps seed expansion and PKCS#8 output covered.
+    // CONTRACT.md section 6.16 allows an unsupported operation to be declined
+    // consistently, including before inspecting invalid ciphertext.
+    #[test]
+    fn decryption_is_not_advertised_or_dispatched() {
+        let document = generate_pkcs8(1024).unwrap();
+        let key = Loader.load(PrivateKeyMaterial::Pkcs8(&document)).unwrap();
+        for algorithm in [
+            AsymmetricEncryptionAlgorithm::RsaPkcs1v15,
+            AsymmetricEncryptionAlgorithm::RsaOaepSha1,
+            AsymmetricEncryptionAlgorithm::RsaOaepSha256,
+        ] {
+            assert!(!key.supports(KeyOperation::Decrypt(algorithm)));
+            for ciphertext in [Vec::new(), vec![0; 128]] {
+                assert!(matches!(key.decrypt(algorithm, &ciphertext),
+                    Err(Error::Unsupported(Algorithm::AsymmetricEncryption(value))) if value == algorithm));
+            }
+        }
+    }
+
     #[test]
     fn generated_key_loads() {
         let document = generate_pkcs8(1024).unwrap();
@@ -486,7 +493,7 @@ mod tests {
             key.n().as_ref().clone(),
             key.d().clone(),
             key.e().clone(),
-            key.primes().to_vec(),
+            key.primes().iter().map(|prime| prime.as_ref().clone()).collect(),
         )
         .unwrap();
         let document = swapped.to_pkcs8_der().unwrap();

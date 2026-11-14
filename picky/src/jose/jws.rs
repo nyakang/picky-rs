@@ -48,8 +48,8 @@ pub enum JwsError {
     },
 }
 
-impl From<rsa::errors::Error> for JwsError {
-    fn from(e: rsa::errors::Error) -> Self {
+impl From<rsa::Error> for JwsError {
+    fn from(e: rsa::Error) -> Self {
         Self::Rsa { context: e.to_string() }
     }
 }
